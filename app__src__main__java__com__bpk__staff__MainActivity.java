@@ -341,6 +341,12 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setSmsBackground(boolean on) {   // this tablet owns the SIM: let the background service send the texts, even with the screen off
+            if (!trustedCaller()) return;
+            prefs.edit().putBoolean("sms_bg", on).apply();
+        }
+
+        @JavascriptInterface
         public void stopAlerts() {
             if (!trustedCaller()) return;
             prefs.edit().remove("alert_token").apply();

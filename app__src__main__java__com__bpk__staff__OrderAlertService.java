@@ -25,6 +25,15 @@ import android.os.PowerManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import android.Manifest;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.telephony.SmsManager;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
@@ -75,6 +84,7 @@ public class OrderAlertService extends Service {
                 public void run() {
                     while (running) {
                         try { poll(); } catch (Exception ignored) { }
+                        try { smsStep(); } catch (Exception ignored) { }   // texts (loyalty codes, receipts...) go out even while the screen is off
                         try { Thread.sleep(EVERY_MS); } catch (InterruptedException e) { break; }
                     }
                 }
@@ -194,6 +204,65 @@ public class OrderAlertService extends Service {
                 try { if (ring != null) { ring.stop(); ring = null; } } catch (Exception ignored) { }
             }
         });
+    }
+
+
+    // ---- texts from this tablet's SIM, sent from the background so a sleeping tablet still sends them ----
+    private String httpJson(String method, String url, String token, String bodyJson) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(8000); c.setReadTimeout(8000); c.setRequestMethod(method);
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        if (bodyJson != null) { c.setDoOutput(true); c.setRequestProperty("Content-Type", "application/json"); OutputStream os = c.getOutputStream(); os.write(bodyJson.getBytes("UTF-8")); os.close(); }
+        int code = c.getResponseCode();
+        if (code != 200) return null;
+        StringBuilder sb = new StringBuilder(); BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8")); String line;
+        while ((line = br.readLine()) != null) sb.append(line);
+        br.close(); return sb.toString();
+    }
+
+    private boolean sendOneSms(String id, String phone, String body, String[] err) {
+        try {
+            SmsManager sm = Build.VERSION.SDK_INT >= 31 ? getSystemService(SmsManager.class) : SmsManager.getDefault();
+            ArrayList<String> parts = sm.divideMessage(body);
+            final int total = parts.size();
+            final String action = "com.bpk.staff.BGSMS_" + id + "_" + System.nanoTime();
+            final CountDownLatch latch = new CountDownLatch(total);
+            final boolean[] bad = {false};
+            BroadcastReceiver rec = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) { if (getResultCode() != android.app.Activity.RESULT_OK) bad[0] = true; latch.countDown(); }
+            };
+            if (Build.VERSION.SDK_INT >= 33) registerReceiver(rec, new IntentFilter(action), Context.RECEIVER_NOT_EXPORTED);
+            else registerReceiver(rec, new IntentFilter(action));
+            try {
+                ArrayList<PendingIntent> sent = new ArrayList<>();
+                for (int i = 0; i < total; i++) { Intent in = new Intent(action); in.setPackage(getPackageName()); sent.add(PendingIntent.getBroadcast(this, i, in, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)); }
+                sm.sendMultipartTextMessage(phone, null, parts, sent, null);
+                if (!latch.await(40, TimeUnit.SECONDS)) { err[0] = "no answer from phone"; return false; }
+            } finally { try { unregisterReceiver(rec); } catch (Exception ignored) { } }
+            if (bad[0]) { err[0] = "the phone could not send it"; return false; }
+            return true;
+        } catch (SecurityException e) { err[0] = "text permission missing"; return false; }
+        catch (Exception e) { err[0] = e.getMessage() == null ? "error" : e.getMessage(); return false; }
+    }
+
+    private void smsStep() throws Exception {
+        SharedPreferences prefs = getSharedPreferences("bpk", MODE_PRIVATE);
+        if (!prefs.getBoolean("sms_bg", false)) return;                      // this tablet is not the one that sends texts
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) return;
+        String token = prefs.getString("alert_token", ""); if (token.isEmpty()) return;
+        String base = prefs.getString("server", "https://mybpk.com");
+        for (int n = 0; n < 5 && running; n++) {
+            String res = httpJson("GET", base + "/api/sms/pending?limit=1", token, null);
+            if (res == null) return;
+            JSONObject root = new JSONObject(res); JSONArray ms = root.optJSONArray("messages");
+            if (ms == null || ms.length() == 0) return;
+            JSONObject m = ms.getJSONObject(0); int id = m.getInt("id");
+            String[] err = {""};
+            boolean ok = sendOneSms(String.valueOf(id), m.optString("phone"), m.optString("body"), err);
+            JSONObject r = new JSONObject(); r.put("ok", ok); r.put("error", err[0]);
+            httpJson("POST", base + "/api/sms/" + id + "/result", token, r.toString());
+            try { Thread.sleep(Math.max(1, root.optInt("gap", 4)) * 1000L); } catch (InterruptedException e) { return; }
+        }
     }
 
     private void poll() throws Exception {

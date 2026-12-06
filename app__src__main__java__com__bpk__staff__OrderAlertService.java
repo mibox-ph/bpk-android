@@ -30,6 +30,9 @@ import android.content.BroadcastReceiver;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.telephony.SmsManager;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -56,6 +59,14 @@ public class OrderAlertService extends Service {
     private MediaPlayer mp;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean ringing = false;
+    // the alarm follows Admin > Settings > Sounds (sound, on/off, who hears it, length, repeat)
+    private volatile boolean planSet = false, planMute = false;
+    private volatile File planFile = null;
+    private volatile long planPlayMs = 0, planGapMs = 0;
+    private JSONObject cfgCache = null;
+    private long cfgAt = 0;
+    private final Runnable cycleRun = new Runnable() { @Override public void run() { playCycle(); } };
+    private final Runnable cutRun = new Runnable() { @Override public void run() { cutPlayer(); } };
     private volatile long testUntil = 0;
 
     @Override
@@ -92,7 +103,7 @@ public class OrderAlertService extends Service {
             worker.start();
         }
         if (stopTest) { testUntil = 0; stopRing(); }
-        else if (test) { testUntil = System.currentTimeMillis() + 12000; startRing(); ui.postDelayed(new Runnable() { @Override public void run() { stopRing(); } }, 12000); }
+        else if (test) { testUntil = System.currentTimeMillis() + 12000; planSet = false; startRing(); ui.postDelayed(new Runnable() { @Override public void run() { stopRing(); } }, 12000); }
         return START_STICKY;
     }
 
@@ -156,6 +167,15 @@ public class OrderAlertService extends Service {
     private void startRing() {
         if (ringing) return;
         ringing = true;
+        if (planSet && planMute) { ringing = false; return; }   // switched off (or not for this tablet) in Admin > Settings > Sounds
+        if (planSet && planFile != null) {
+            ui.post(new Runnable() { @Override public void run() {
+                try { AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE); if (am != null) am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0); } catch (Exception ignored) { }
+                playCycle();
+            } });
+            ui.postDelayed(new Runnable() { @Override public void run() { stopRing(); } }, 120000);
+            return;
+        }
         ui.post(new Runnable() {
             @Override
             public void run() {
@@ -197,6 +217,7 @@ public class OrderAlertService extends Service {
 
     private void stopRing() {
         ringing = false;
+        ui.removeCallbacks(cycleRun); ui.removeCallbacks(cutRun);
         ui.post(new Runnable() {
             @Override
             public void run() {
@@ -206,6 +227,97 @@ public class OrderAlertService extends Service {
         });
     }
 
+
+    // ---- the alarm sound chosen in Admin > Settings > Sounds ----
+    /** Runs on the worker thread: reads the admin's sound settings for this kind of alert and prepares the sound file. */
+    private void planRing(String kind, String role, String token, String base) throws Exception {
+        planSet = false; planMute = false; planFile = null; planPlayMs = 0; planGapMs = 0;
+        JSONObject ev;
+        long now = System.currentTimeMillis();
+        if (cfgCache != null && now - cfgAt < 20000) ev = cfgCache;
+        else { String body = httpJson("GET", base + "/api/sounds-config?t=" + now, token, null); if (body == null) return; ev = new JSONObject(body).getJSONObject("events"); cfgCache = ev; cfgAt = now; }
+        JSONObject c = ev.optJSONObject(kind);
+        if (c == null) return;
+        planSet = true;
+        if (c.optInt("on", 1) == 0) { planMute = true; return; }
+        JSONObject roles = c.optJSONObject("roles");
+        if (roles != null && roles.has(role) && roles.optInt(role, 1) == 0) { planMute = true; return; }
+        planPlayMs = Math.max(0, c.optInt("secs", 0)) * 1000L;
+        planGapMs = Math.max(0, c.optInt("rep", 0)) * 1000L;
+        String file = c.optString("file", ""), orig = c.optString("original", "");
+        if (file.isEmpty()) file = orig.isEmpty() ? "siren" : orig;
+        if (file.equals("siren")) planFile = sirenFile();
+        else planFile = downloadSound(base, file);
+    }
+
+    private File sirenFile() {
+        try {
+            File f = new File(getCacheDir(), "siren.wav");
+            if (f.exists() && f.length() > 1000) return f;
+            int rate = 22050; java.io.ByteArrayOutputStream pcm = new java.io.ByteArrayOutputStream();
+            for (int i = 0; i < 3; i++) {
+                int[] hz = {950, 650};
+                for (int h : hz) {
+                    int n = (int) (rate * 0.18), gap = (int) (rate * 0.02);
+                    for (int j = 0; j < n; j++) { short v = (short) (((int) (j * 2.0 * h / rate) % 2 == 0) ? 14000 : -14000); pcm.write(v & 0xff); pcm.write((v >> 8) & 0xff); }
+                    for (int j = 0; j < gap; j++) { pcm.write(0); pcm.write(0); }
+                }
+            }
+            byte[] d = pcm.toByteArray(); int len = d.length;
+            java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+            o.write("RIFF".getBytes()); w32(o, 36 + len); o.write("WAVEfmt ".getBytes()); w32(o, 16); w16(o, 1); w16(o, 1); w32(o, rate); w32(o, rate * 2); w16(o, 2); w16(o, 16); o.write("data".getBytes()); w32(o, len); o.write(d);
+            FileOutputStream fo = new FileOutputStream(f); fo.write(o.toByteArray()); fo.close();
+            return f;
+        } catch (Exception e) { return null; }
+    }
+    private static void w32(java.io.ByteArrayOutputStream o, int v) { o.write(v & 0xff); o.write((v >> 8) & 0xff); o.write((v >> 16) & 0xff); o.write((v >> 24) & 0xff); }
+    private static void w16(java.io.ByteArrayOutputStream o, int v) { o.write(v & 0xff); o.write((v >> 8) & 0xff); }
+
+    private File downloadSound(String base, String file) {
+        try {
+            if (!file.matches("^sounds/[A-Za-z0-9_./-]+$") || file.contains("..")) return null;
+            File f = new File(getCacheDir(), "snd_" + file.replaceAll("[^A-Za-z0-9._-]", "_"));
+            if (f.exists() && f.length() > 500) return f;
+            HttpURLConnection c = (HttpURLConnection) new URL(base + "/staff/" + file).openConnection();
+            c.setConnectTimeout(8000); c.setReadTimeout(12000);
+            if (c.getResponseCode() != 200) return null;
+            File tmp = new File(getCacheDir(), f.getName() + ".tmp");
+            InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(tmp);
+            byte[] buf = new byte[8192]; int n; while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.close(); in.close();
+            if (tmp.length() < 500) { tmp.delete(); return null; }
+            if (!tmp.renameTo(f)) return null;
+            return f;
+        } catch (Exception e) { return null; }
+    }
+
+    /** Main thread: plays the chosen sound, waits the chosen repeat time, plays again, until the app is opened (or 2 minutes). */
+    private void playCycle() {
+        if (!ringing || planFile == null) return;
+        try {
+            try { if (mp != null) { mp.stop(); mp.release(); } } catch (Exception ignored) { }
+            mp = new MediaPlayer();
+            mp.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            mp.setDataSource(planFile.getAbsolutePath());
+            mp.setLooping(false);
+            mp.setVolume(1f, 1f);
+            mp.prepare();
+            final long gap = planGapMs > 0 ? planGapMs : 3000;   // asleep, the alarm keeps repeating until the app is opened
+            mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() { @Override public void onCompletion(MediaPlayer m) { ui.removeCallbacks(cutRun); ui.removeCallbacks(cycleRun); if (ringing) ui.postDelayed(cycleRun, gap); } });
+            mp.start();
+            ui.removeCallbacks(cutRun);
+            if (planPlayMs > 0) ui.postDelayed(cutRun, planPlayMs);
+        } catch (Exception e) {
+            planFile = null;   // could not play it: fall back to the built-in alarm
+            ringing = false; startRing();
+        }
+    }
+
+    private void cutPlayer() {
+        try { if (mp != null && mp.isPlaying()) mp.stop(); } catch (Exception ignored) { }
+        ui.removeCallbacks(cycleRun);
+        if (ringing) ui.postDelayed(cycleRun, planGapMs > 0 ? planGapMs : 3000);
+    }
 
     // ---- texts from this tablet's SIM, sent from the background so a sleeping tablet still sends them ----
     private String httpJson(String method, String url, String token, String bodyJson) throws Exception {
@@ -287,6 +399,9 @@ public class OrderAlertService extends Service {
         Set<String> now = new HashSet<>();
         String title = "NEW ONLINE ORDER", text = "";
         boolean fresh = false;
+        String kind = "order";
+        String rt = root.optString("title", "");
+        String role = rt.contains("KITCHEN") ? "kitchen" : rt.contains("DRINKS") ? "drinks" : root.optString("role", "").equals("waiter") ? "waiter" : "cashier";
         int fo = 0;
         for (int i = 0; i < arr.length(); i++) { String k = "o" + arr.getInt(i); now.add(k); if (!known.contains(k)) { fresh = true; fo++; } }
         if (fo > 0) text = arr.length() > 1 ? arr.length() + " online orders are waiting. Tap to open." : "An online order is waiting. Tap to open.";
@@ -297,10 +412,10 @@ public class OrderAlertService extends Service {
                 JSONObject a = al.getJSONObject(i); String k = a.optString("key", "");
                 if (k.isEmpty()) continue;
                 now.add(k);
-                if (!known.contains(k)) { fresh = true; title = a.optString("title", "BPK"); text = a.optString("text", "Tap to open."); }
+                if (!known.contains(k)) { fresh = true; title = a.optString("title", "BPK"); text = a.optString("text", "Tap to open."); kind = k.startsWith("s") ? "service" : (title.contains("BILL") || title.contains("GCASH") ? "bill" : "call"); }
             }
         }
-        if (fresh && !first && !MainActivity.inFront) newOrder(title, text);
+        if (fresh && !first && !MainActivity.inFront) { try { planRing(kind, role, token, base); } catch (Exception e) { planSet = false; } newOrder(title, text); }
         if ((now.isEmpty() || MainActivity.inFront) && System.currentTimeMillis() > testUntil) { stopRing(); if (now.isEmpty()) ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).cancel(12); }
         known.clear();
         known.addAll(now);
